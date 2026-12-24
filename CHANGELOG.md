@@ -4,6 +4,17 @@ All notable changes to the AIVory Monitor Go Agent will be documented in this fi
 
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-23
+
+### Added
+- The agent removes passwords, tokens, keys and cookies before data leaves the process
+- `Flush(timeout)` waits until each captured error is sent
+
+### Fixed
+- Errors go into a queue. An error before the connection or during an outage is not lost
+- The agent has no limit for reconnects
+- The agent does not handle signals. Your application decides what SIGTERM does
+
 ## [0.1.2] - 2026-04-02
 
 ### Fixed

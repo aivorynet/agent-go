@@ -190,6 +190,8 @@ func CaptureValue(name string, value interface{}, maxDepth int) Variable {
 	return captureValue(name, value, 0, maxDepth)
 }
 
+const agentPackages = "github.com/aivorynet/agent-go/pkg/"
+
 func captureStackTrace(skip int) []StackFrame {
 	var frames []StackFrame
 	pcs := make([]uintptr, 50)
@@ -205,6 +207,11 @@ func captureStackTrace(skip int) []StackFrame {
 
 		// Skip runtime internals
 		if strings.HasPrefix(frame.Function, "runtime.") {
+			continue
+		}
+
+		// Skip the agent itself, so that the first frame is the place of the error
+		if strings.HasPrefix(frame.Function, agentPackages) && !strings.HasSuffix(frame.File, "_test.go") {
 			continue
 		}
 

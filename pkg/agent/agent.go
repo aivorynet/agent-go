@@ -4,15 +4,15 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
-	"os/signal"
 	"sync"
-	"syscall"
+	"time"
 
 	"github.com/aivorynet/agent-go/pkg/breakpoint"
 	"github.com/aivorynet/agent-go/pkg/capture"
 	"github.com/aivorynet/agent-go/pkg/transport"
 )
+
+const flushTimeout = 3 * time.Second
 
 // Agent is the main AIVory Monitor agent.
 type Agent struct {
@@ -50,7 +50,7 @@ func Init(options ...ConfigOption) *Agent {
 
 		globalAgent.Start()
 
-		log.Printf("[AIVory Monitor] Agent v1.0.0 initialized")
+		log.Printf("[AIVory Monitor] Agent v%s initialized", transport.Version)
 		log.Printf("[AIVory Monitor] Environment: %s", config.Environment)
 	})
 
@@ -72,7 +72,7 @@ func (a *Agent) Start() {
 	}
 
 	// Initialize connection
-	a.connection = transport.NewConnection(a.config.BackendURL, a.config.APIKey, a.config.AgentID, a.config.Debug)
+	a.connection = transport.NewConnection(a.config.BackendURL, a.config.APIKey, a.config.AgentID, a.config.Environment, a.config.Debug)
 
 	// Initialize breakpoint support
 	if a.config.EnableBreakpoints {
@@ -83,8 +83,8 @@ func (a *Agent) Start() {
 	// Connect to backend
 	go a.connection.Connect(context.Background())
 
-	// Handle shutdown signals
-	go a.handleSignals()
+	// No signal handler: it would take Ctrl+C and SIGTERM away from the program.
+	// A captured error leaves within milliseconds. Call Shutdown for an orderly end.
 
 	a.started = true
 
@@ -103,6 +103,7 @@ func (a *Agent) Stop() {
 	}
 
 	if a.connection != nil {
+		a.connection.Flush(flushTimeout)
 		a.connection.Disconnect()
 	}
 
@@ -147,6 +148,7 @@ func (a *Agent) CaptureError(err error, ctx ...map[string]interface{}) {
 		captured.Context["user"] = a.user
 	}
 	a.mu.RUnlock()
+	capture.Scrub(captured)
 
 	if a.connection != nil {
 		a.connection.SendException(captured)
@@ -166,6 +168,8 @@ func (a *Agent) handlePanic(r interface{}) {
 	}
 
 	a.CaptureError(err, map[string]interface{}{"panic": true})
+	// The program ends after this call.
+	a.Flush(flushTimeout)
 }
 
 // CapturePanic captures a panic value with recovery.
@@ -213,12 +217,12 @@ func (a *Agent) Config() *Config {
 	return a.config
 }
 
-func (a *Agent) handleSignals() {
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-	<-sigChan
-	a.Stop()
+// Flush waits until each captured error is sent. It returns false when the time is over first.
+func (a *Agent) Flush(timeout time.Duration) bool {
+	if a.connection == nil {
+		return true
+	}
+	return a.connection.Flush(timeout)
 }
 
 // Package-level convenience functions
@@ -265,6 +269,14 @@ func Breakpoint(id string) {
 	if globalAgent != nil && globalAgent.breakpointMgr != nil {
 		globalAgent.breakpointMgr.Hit(id)
 	}
+}
+
+// Flush waits until each error of the global agent is sent. Call it before os.Exit or log.Fatal.
+func Flush(timeout time.Duration) bool {
+	if globalAgent == nil {
+		return true
+	}
+	return globalAgent.Flush(timeout)
 }
 
 // Shutdown stops the global agent.

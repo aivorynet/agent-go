@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -13,23 +14,32 @@ import (
 	"github.com/aivorynet/agent-go/pkg/capture"
 )
 
+// Version is the version of the agent.
+const Version = "1.1.0"
+
+const maxPending = 100
+
 // Connection represents a WebSocket connection to the AIVory backend.
 type Connection struct {
 	url       string
 	apiKey    string
 	agentID   string
+	environment string
 	debug     bool
 	conn      *websocket.Conn
 	connected bool
 	authenticated bool
 	mu        sync.RWMutex
 
-	reconnectAttempts    int
-	maxReconnectAttempts int
-	reconnectDelay       time.Duration
+	reconnectAttempts int
+	reconnectDelay    time.Duration
 
-	messageQueue chan []byte
-	done         chan struct{}
+	// Messages that wait for the connection, oldest first.
+	pending   [][]byte
+	pendingMu sync.Mutex
+	wake      chan struct{}
+	done      chan struct{}
+	stopOnce  sync.Once
 
 	breakpointCallback func(string, interface{})
 }
@@ -42,15 +52,15 @@ type Message struct {
 }
 
 // NewConnection creates a new connection.
-func NewConnection(url, apiKey, agentID string, debug bool) *Connection {
+func NewConnection(url, apiKey, agentID, environment string, debug bool) *Connection {
 	return &Connection{
 		url:                  url,
 		apiKey:               apiKey,
 		agentID:              agentID,
+		environment:          environment,
 		debug:                debug,
-		maxReconnectAttempts: 10,
 		reconnectDelay:       time.Second,
-		messageQueue:         make(chan []byte, 100),
+		wake:                 make(chan struct{}, 1),
 		done:                 make(chan struct{}),
 	}
 }
@@ -72,13 +82,9 @@ func (c *Connection) Connect(ctx context.Context) {
 				log.Printf("[AIVory Monitor] Connection error: %v", err)
 			}
 
+			// No limit: an agent that gives up during an outage stays silent until the next restart.
 			c.reconnectAttempts++
-			if c.reconnectAttempts > c.maxReconnectAttempts {
-				log.Println("[AIVory Monitor] Max reconnect attempts reached")
-				return
-			}
-
-			delay := c.reconnectDelay * time.Duration(1<<uint(c.reconnectAttempts-1))
+			delay := c.reconnectDelay * time.Duration(1<<uint(min(c.reconnectAttempts-1, 6)))
 			if delay > 60*time.Second {
 				delay = 60 * time.Second
 			}
@@ -87,18 +93,60 @@ func (c *Connection) Connect(ctx context.Context) {
 				log.Printf("[AIVory Monitor] Reconnecting in %v (attempt %d)", delay, c.reconnectAttempts)
 			}
 
-			time.Sleep(delay)
+			if !c.sleep(ctx, delay) {
+				return
+			}
 			continue
 		}
 
-		c.reconnectAttempts = 0
-		c.runMessageLoop()
+		registered := c.runMessageLoop()
+		if registered {
+			c.reconnectAttempts = 0
+		} else {
+			c.reconnectAttempts++
+		}
+		if !c.sleep(ctx, c.reconnectDelay*time.Duration(1<<uint(min(c.reconnectAttempts, 6)))) {
+			return
+		}
+	}
+}
+
+// sleep waits, and returns false when the agent stops first.
+func (c *Connection) sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-c.done:
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+// Flush waits until each queued message is sent. It returns false when the time is over first.
+func (c *Connection) Flush(timeout time.Duration) bool {
+	end := time.Now().Add(timeout)
+	for {
+		c.pendingMu.Lock()
+		empty := len(c.pending) == 0
+		c.pendingMu.Unlock()
+		if empty {
+			return true
+		}
+		select {
+		case <-c.done:
+			return false
+		case <-time.After(10 * time.Millisecond):
+		}
+		if time.Now().After(end) {
+			return false
+		}
 	}
 }
 
 // Disconnect closes the connection.
 func (c *Connection) Disconnect() {
-	close(c.done)
+	c.stopOnce.Do(func() { close(c.done) })
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -165,20 +213,30 @@ func (c *Connection) connect() error {
 }
 
 func (c *Connection) authenticate() {
-	hostname := ""
-	// Get hostname (simplified)
+	hostname, _ := os.Hostname()
 
 	payload := map[string]interface{}{
 		"api_key":       c.apiKey,
-		"agent_version": "0.1.2",
+		"agent_version": Version,
 		"hostname":      hostname,
 		"runtime":       "go",
+		"agent_id":      c.agentID,
+		"environment":   c.environment,
 	}
 
 	c.sendDirect("register", payload)
 }
 
-func (c *Connection) runMessageLoop() {
+// runMessageLoop returns when the connection ends. The result is true when the backend accepted the agent.
+func (c *Connection) runMessageLoop() (registered bool) {
+	c.mu.RLock()
+	conn := c.conn
+	c.mu.RUnlock()
+	if conn == nil {
+		return false
+	}
+	defer conn.Close()
+
 	// Start heartbeat
 	heartbeatTicker := time.NewTicker(30 * time.Second)
 	defer heartbeatTicker.Stop()
@@ -188,7 +246,7 @@ func (c *Connection) runMessageLoop() {
 	go func() {
 		defer close(readDone)
 		for {
-			_, message, err := c.conn.ReadMessage()
+			_, message, err := conn.ReadMessage()
 			if err != nil {
 				if c.debug && !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
 					log.Printf("[AIVory Monitor] Read error: %v", err)
@@ -211,18 +269,58 @@ func (c *Connection) runMessageLoop() {
 			c.mu.Unlock()
 			return
 		case <-heartbeatTicker.C:
-			if c.authenticated {
+			if c.IsConnected() {
 				c.send("heartbeat", map[string]interface{}{
 					"timestamp": time.Now().UnixMilli(),
 				})
 			}
-		case msg := <-c.messageQueue:
-			c.mu.RLock()
-			if c.conn != nil && c.connected && c.authenticated {
-				c.conn.WriteMessage(websocket.TextMessage, msg)
+		case <-c.wake:
+			if !c.IsConnected() {
+				continue // handleRegistered wakes this loop again
 			}
-			c.mu.RUnlock()
+			registered = true
+			if err := c.writePending(conn); err != nil {
+				if c.debug {
+					log.Printf("[AIVory Monitor] Write error: %v", err)
+				}
+				c.mu.Lock()
+				c.connected = false
+				c.authenticated = false
+				c.mu.Unlock()
+				return
+			}
 		}
+	}
+}
+
+// writePending sends the queue. A message leaves the queue only after it was sent.
+func (c *Connection) writePending(conn *websocket.Conn) error {
+	for {
+		c.pendingMu.Lock()
+		if len(c.pending) == 0 {
+			c.pendingMu.Unlock()
+			return nil
+		}
+		msg := c.pending[0]
+		c.pendingMu.Unlock()
+
+		conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+			return err
+		}
+
+		c.pendingMu.Lock()
+		if len(c.pending) > 0 && &c.pending[0][0] == &msg[0] {
+			c.pending = c.pending[1:]
+		}
+		c.pendingMu.Unlock()
+	}
+}
+
+func (c *Connection) wakeSender() {
+	select {
+	case c.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -244,6 +342,7 @@ func (c *Connection) handleMessage(data []byte) {
 		c.handleRegistered()
 	case "error":
 		c.handleError(msg.Payload)
+	case "heartbeat_ack":
 	case "set_breakpoint":
 		if c.breakpointCallback != nil {
 			c.breakpointCallback("set", msg.Payload)
@@ -263,6 +362,7 @@ func (c *Connection) handleRegistered() {
 	c.mu.Lock()
 	c.authenticated = true
 	c.mu.Unlock()
+	c.wakeSender()
 
 	if c.debug {
 		log.Println("[AIVory Monitor] Agent registered")
@@ -282,7 +382,6 @@ func (c *Connection) handleError(payload interface{}) {
 
 	if code == "auth_error" || code == "invalid_api_key" {
 		log.Println("[AIVory Monitor] Authentication failed, disabling reconnect")
-		c.maxReconnectAttempts = 0
 		c.Disconnect()
 	}
 }
@@ -302,22 +401,13 @@ func (c *Connection) send(msgType string, payload interface{}) {
 		return
 	}
 
-	c.mu.RLock()
-	connected := c.connected && c.authenticated
-	c.mu.RUnlock()
-
-	if connected {
-		select {
-		case c.messageQueue <- data:
-		default:
-			// Queue full, drop oldest
-			select {
-			case <-c.messageQueue:
-			default:
-			}
-			c.messageQueue <- data
-		}
+	c.pendingMu.Lock()
+	if len(c.pending) >= maxPending {
+		c.pending = c.pending[1:] // the oldest message goes
 	}
+	c.pending = append(c.pending, data)
+	c.pendingMu.Unlock()
+	c.wakeSender()
 }
 
 func (c *Connection) sendDirect(msgType string, payload interface{}) {
